@@ -47,13 +47,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "JoinVerticesProcess.h"
 #include "ProcessHelper.h"
-#include <assimp/Vertex.h>
 #include <assimp/TinyFormatter.h>
 
 #include <stdio.h>
-#include <unordered_set>
-#include <unordered_map>
+#include <cmath>
+#include <functional>
 #include <memory>
+#include <unordered_map>
+#include <vector>
 
 using namespace Assimp;
 
@@ -99,51 +100,148 @@ void JoinVerticesProcess::Execute( aiScene* pScene) {
 
 namespace {
 
-bool areVerticesEqual(
-    const Vertex &lhs,
-    const Vertex &rhs,
-    unsigned numUVChannels,
-    unsigned numColorChannels) {
-    // A little helper to find locally close vertices faster.
-    // Try to reuse the lookup table from the last step.
-    const static float epsilon = 1e-5f;
+// Whether every stream `mesh` holds has the same value at the vertices `a` and `b`. A mesh and
+// the shapes it morphs to (aiAnimMesh) hold their streams under the same names.
+template <class XMesh>
+bool sameStreams(const XMesh *mesh, unsigned int a, unsigned int b) {
+    static const float epsilon = 1e-5f;
     // Squared because we check against squared length of the vector difference
     static const float squareEpsilon = epsilon * epsilon;
+    const auto differ = [&](const aiVector3D *stream) {
+        return stream != nullptr && (stream[a] - stream[b]).SquareLength() > squareEpsilon;
+    };
 
-    // Square compare is useful for animeshes vertices compare
-    if ((lhs.position - rhs.position).SquareLength() > squareEpsilon) {
+    if (differ(mesh->mNormals) || differ(mesh->mTangents) || differ(mesh->mBitangents)) {
         return false;
     }
-
-    // We just test the other attributes even if they're not present in the mesh.
-    // In this case they're initialized to 0 so the comparison succeeds.
-    // By this method the non-present attributes are effectively ignored in the comparison.
-    if ((lhs.normal - rhs.normal).SquareLength() > squareEpsilon) {
-        return false;
-    }
-
-    if ((lhs.tangent - rhs.tangent).SquareLength() > squareEpsilon) {
-        return false;
-    }
-
-    if ((lhs.bitangent - rhs.bitangent).SquareLength() > squareEpsilon) {
-        return false;
-    }
-
-    for (unsigned i = 0; i < numUVChannels; i++) {
-        if ((lhs.texcoords[i] - rhs.texcoords[i]).SquareLength() > squareEpsilon) {
+    for (unsigned int i = 0; mesh->HasTextureCoords(i); ++i) {
+        if (differ(mesh->mTextureCoords[i])) {
             return false;
         }
     }
-
-    for (unsigned i = 0; i < numColorChannels; i++) {
-        if (GetColorDifference(lhs.colors[i], rhs.colors[i]) > squareEpsilon) {
+    for (unsigned int i = 0; mesh->HasVertexColors(i); ++i) {
+        if (GetColorDifference(mesh->mColors[i][a], mesh->mColors[i][b]) > squareEpsilon) {
             return false;
         }
     }
-
     return true;
 }
+
+// The bones that move each vertex of a mesh and how much each one does, a vertex's in the order
+// the mesh lists its bones.
+class VertexInfluences {
+public:
+    explicit VertexInfluences(const aiMesh *mesh) {
+        if (!mesh->HasBones()) {
+            return;
+        }
+        mFirst.resize(static_cast<size_t>(mesh->mNumVertices) + 1, 0);
+        forEach(mesh, [this](unsigned int vertex, Influence) { ++mFirst[vertex + 1]; });
+        for (size_t v = 1; v < mFirst.size(); ++v) {
+            mFirst[v] += mFirst[v - 1];
+        }
+        mInfluences.resize(mFirst.back());
+        std::vector<size_t> next(mFirst.begin(), mFirst.end() - 1);
+        forEach(mesh, [&](unsigned int vertex, Influence influence) { mInfluences[next[vertex]++] = influence; });
+    }
+
+    bool same(unsigned int a, unsigned int b) const {
+        if (mFirst.empty()) {
+            return true;
+        }
+        const size_t count = mFirst[a + 1] - mFirst[a];
+        if (count != mFirst[b + 1] - mFirst[b]) {
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const Influence &lhs = mInfluences[mFirst[a] + i];
+            const Influence &rhs = mInfluences[mFirst[b] + i];
+            if (lhs.bone != rhs.bone || std::fabs(lhs.weight - rhs.weight) > 1e-5f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    struct Influence {
+        unsigned int bone;
+        float weight;
+    };
+
+    template <class Visit>
+    static void forEach(const aiMesh *mesh, Visit visit) {
+        for (unsigned int bone = 0; bone < mesh->mNumBones; ++bone) {
+            const aiBone *source = mesh->mBones[bone];
+            if (source->mWeights == nullptr) {
+                continue;
+            }
+            for (unsigned int w = 0; w < source->mNumWeights; ++w) {
+                const aiVertexWeight &weight = source->mWeights[w];
+                if (weight.mWeight != 0.f && weight.mVertexId < mesh->mNumVertices) {
+                    visit(weight.mVertexId, Influence{ bone, static_cast<float>(weight.mWeight) });
+                }
+            }
+        }
+    }
+
+    // Vertex v's influences are mInfluences[mFirst[v]] up to mInfluences[mFirst[v + 1]].
+    std::vector<size_t> mFirst;
+    std::vector<Influence> mInfluences;
+};
+
+// Hashes a vertex, named by its index, over where it stands in the mesh and in each shape the
+// mesh morphs to.
+struct VertexHash {
+    const aiMesh *mesh;
+
+    size_t operator()(unsigned int vertex) const {
+        size_t seed = 0;
+        combine(seed, mesh->mVertices[vertex]);
+        for (unsigned int i = 0; i < mesh->mNumAnimMeshes; ++i) {
+            if (mesh->mAnimMeshes[i]->HasPositions()) {
+                combine(seed, mesh->mAnimMeshes[i]->mVertices[vertex]);
+            }
+        }
+        return seed;
+    }
+
+private:
+    static void combine(size_t &seed, const aiVector3D &v) {
+        const std::hash<ai_real> hasher;
+        for (const ai_real c : { v.x, v.y, v.z }) {
+            seed ^= hasher(c) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
+        }
+    }
+};
+
+// Whether `a` and `b` are the same place. A coordinate that is no number in both is the same in
+// both, so the vertices of a broken mesh still join.
+bool samePlace(const aiVector3D &a, const aiVector3D &b) {
+    const auto same = [](ai_real l, ai_real r) { return l == r || (std::isnan(l) && std::isnan(r)); };
+    return same(a.x, b.x) && same(a.y, b.y) && same(a.z, b.z);
+}
+
+// Whether two vertices, named by their indices, are one vertex: they stand at the same place in
+// the mesh and in each shape it morphs to, every other stream of the mesh and its shapes agrees,
+// and the same bones move them by the same weights.
+struct VertexEqual {
+    const aiMesh *mesh;
+    const VertexInfluences *influences;
+
+    bool operator()(unsigned int a, unsigned int b) const {
+        if (!samePlace(mesh->mVertices[a], mesh->mVertices[b]) || !sameStreams(mesh, a, b)) {
+            return false;
+        }
+        for (unsigned int i = 0; i < mesh->mNumAnimMeshes; ++i) {
+            const aiAnimMesh *shape = mesh->mAnimMeshes[i];
+            if ((shape->HasPositions() && !samePlace(shape->mVertices[a], shape->mVertices[b])) || !sameStreams(shape, a, b)) {
+                return false;
+            }
+        }
+        return influences->same(a, b);
+    }
+};
 
 template<class XMesh>
 void updateXMeshVertices(XMesh *pMesh, std::vector<int> &uniqueVertices) {
@@ -204,45 +302,9 @@ void updateXMeshVertices(XMesh *pMesh, std::vector<int> &uniqueVertices) {
 } // namespace
 
 // ------------------------------------------------------------------------------------------------
-// Unites identical vertices in the given mesh
-// combine hashes
-inline void hash_combine(std::size_t &) {
-    // empty
-}
-
-template <typename T, typename... Rest>
-inline void hash_combine(std::size_t& seed, const T& v, Rest... rest) {
-    std::hash<T> hasher;
-    seed ^= hasher(v) + 0x9e3779b9 + (seed<<6) + (seed>>2);
-    hash_combine(seed, rest...);
-}
-//template specialization for std::hash for Vertex
-template<>
-struct std::hash<Vertex> {
-    std::size_t operator()(Vertex const& v) const noexcept {
-        size_t seed = 0;
-        hash_combine(seed, v.position.x ,v.position.y,v.position.z);
-        return seed;
-    }
-};
-//template specialization for std::equal_to for Vertex
-template<>
-struct std::equal_to<Vertex> {
-    equal_to(unsigned numUVChannels, unsigned numColorChannels) :
-            mNumUVChannels(numUVChannels),
-            mNumColorChannels(numColorChannels) {}
-    bool operator()(const Vertex &lhs, const Vertex &rhs) const {
-        return areVerticesEqual(lhs, rhs, mNumUVChannels, mNumColorChannels);
-    }
-
-private:
-    unsigned mNumUVChannels;
-    unsigned mNumColorChannels;
-};
-
 static constexpr size_t JOINED_VERTICES_MARK = 0x80000000u;
 
-// now start the JoinVerticesProcess
+// Unites identical vertices in the given mesh
 int JoinVerticesProcess::ProcessMesh( aiMesh* pMesh, unsigned int meshIndex) {
     static_assert( AI_MAX_NUMBER_OF_COLOR_SETS    == 8, "AI_MAX_NUMBER_OF_COLOR_SETS    == 8");
 	static_assert( AI_MAX_NUMBER_OF_TEXTURECOORDS == 8, "AI_MAX_NUMBER_OF_TEXTURECOORDS == 8");
@@ -276,80 +338,24 @@ int JoinVerticesProcess::ProcessMesh( aiMesh* pMesh, unsigned int meshIndex) {
     static_assert(AI_MAX_VERTICES == 0x7fffffff, "AI_MAX_VERTICES == 0x7fffffff");
     std::vector<unsigned int> replaceIndex( pMesh->mNumVertices, 0xffffffff);
 
-    // float posEpsilonSqr;
-    SpatialSort *vertexFinder = nullptr;
-    SpatialSort _vertexFinder;
-
-    typedef std::pair<SpatialSort,float> SpatPair;
-    if (shared) {
-        std::vector<SpatPair >* avf;
-        shared->GetProperty(AI_SPP_SPATIAL_SORT,avf);
-        if (avf)    {
-            SpatPair& blubb = (*avf)[meshIndex];
-            vertexFinder  = &blubb.first;
-            // posEpsilonSqr = blubb.second;
-        }
-    }
-    if (!vertexFinder)  {
-        // bad, need to compute it.
-        _vertexFinder.Fill(pMesh->mVertices, pMesh->mNumVertices, sizeof( aiVector3D));
-        vertexFinder = &_vertexFinder;
-        // posEpsilonSqr = ComputePositionEpsilon(pMesh);
-    }
-
-    // Again, better waste some bytes than a realloc ...
-    std::vector<unsigned int> verticesFound;
-    verticesFound.reserve(10);
-
-    // Run an optimized code path if we don't have multiple UVs or vertex colors.
-    // This should yield false in more than 99% of all imports ...
-    const bool hasAnimMeshes = pMesh->mNumAnimMeshes > 0;
-
-    // We'll never have more vertices afterwards.
-    std::vector<std::vector<int>> uniqueAnimatedVertices;
-    if (hasAnimMeshes) {
-        uniqueAnimatedVertices.resize(pMesh->mNumAnimMeshes);
-        for (unsigned int animMeshIndex = 0; animMeshIndex < pMesh->mNumAnimMeshes; animMeshIndex++) {
-            uniqueAnimatedVertices[animMeshIndex].reserve(pMesh->mNumVertices);
-        }
-    }
-    // a map that maps a vertex to its new index
-    const auto numBuckets = pMesh->mNumVertices;
-    const auto hasher = std::hash<Vertex>();
-    const auto comparator = std::equal_to<Vertex>(
-            pMesh->GetNumUVChannels(),
-            pMesh->GetNumColorChannels());
-    std::unordered_map<Vertex, int> vertex2Index(numBuckets, hasher, comparator);
-    // we can not end up with more vertices than we started with
-    vertex2Index.reserve(pMesh->mNumVertices);
+    // The kept vertices, each named by its index in the original mesh, and the index it has in the
+    // joined one.
+    const VertexInfluences influences(pMesh);
+    std::unordered_map<unsigned int, unsigned int, VertexHash, VertexEqual> vertex2Index(
+            pMesh->mNumVertices, VertexHash{ pMesh }, VertexEqual{ pMesh, &influences });
     // Now check each vertex if it brings something new to the table
-    int newIndex = 0;
     for( unsigned int a = 0; a < pMesh->mNumVertices; a++)  {
         // if the vertex is unused Do nothing
         if (!usedVertexIndicesMask[a]) {
             continue;
         }
-        // collect the vertex data
-        Vertex v(pMesh,a);
-        // is the vertex already in the map?
-        auto it = vertex2Index.find(v);
-        // if the vertex is not in the map then it is a new vertex add it.
-        if (it == vertex2Index.end()) {
-            // this is a new vertex give it a new index
-            vertex2Index[v] = newIndex;
-            //keep track of its index and increment 1
-            replaceIndex[a] = newIndex++;
-            // add the vertex to the unique vertices
+        const auto kept = vertex2Index.emplace(a, static_cast<unsigned int>(uniqueVertices.size()));
+        if (kept.second) {
+            replaceIndex[a] = kept.first->second;
             uniqueVertices.push_back(a);
-            if (hasAnimMeshes) {
-                for (unsigned int animMeshIndex = 0; animMeshIndex < pMesh->mNumAnimMeshes; animMeshIndex++) {
-                    uniqueAnimatedVertices[animMeshIndex].emplace_back(a);
-                }
-            }
-        } else{
-            // if the vertex is already there just find the replace index that is appropriate to it
-			// mark it with JOINED_VERTICES_MARK
-            replaceIndex[a] = it->second | JOINED_VERTICES_MARK;
+        } else {
+            // the vertex is one that is kept already: name that one, marked with JOINED_VERTICES_MARK
+            replaceIndex[a] = kept.first->second | JOINED_VERTICES_MARK;
         }
     }
 
@@ -368,10 +374,8 @@ int JoinVerticesProcess::ProcessMesh( aiMesh* pMesh, unsigned int meshIndex) {
     }
 
     updateXMeshVertices(pMesh, uniqueVertices);
-    if (hasAnimMeshes) {
-        for (unsigned int animMeshIndex = 0; animMeshIndex < pMesh->mNumAnimMeshes; animMeshIndex++) {
-            updateXMeshVertices(pMesh->mAnimMeshes[animMeshIndex], uniqueAnimatedVertices[animMeshIndex]);
-        }
+    for (unsigned int animMeshIndex = 0; animMeshIndex < pMesh->mNumAnimMeshes; animMeshIndex++) {
+        updateXMeshVertices(pMesh->mAnimMeshes[animMeshIndex], uniqueVertices);
     }
 
     // adjust the indices in all faces
@@ -404,11 +408,12 @@ int JoinVerticesProcess::ProcessMesh( aiMesh* pMesh, unsigned int meshIndex) {
             ASSIMP_LOG_ERROR( "X-Export: aiBone shall contain weights, but pointer to them is nullptr." );
         }
 
-        if (newWeights.size() > 0) {
-            // kill the old and replace them with the translated weights
-            delete [] bone->mWeights;
-            bone->mNumWeights = (unsigned int)newWeights.size();
-
+        // A bone whose weights all named vertices no face uses keeps none, since those vertices
+        // are gone.
+        delete [] bone->mWeights;
+        bone->mWeights = nullptr;
+        bone->mNumWeights = (unsigned int)newWeights.size();
+        if (bone->mNumWeights > 0) {
             bone->mWeights = new aiVertexWeight[bone->mNumWeights];
             memcpy( bone->mWeights, &newWeights[0], bone->mNumWeights * sizeof( aiVertexWeight));
         }
