@@ -449,9 +449,9 @@ template <typename T>
 aiColor4D *GetVertexColorsForType(Ref<Accessor> input, std::vector<unsigned int> *vertexRemappingTable) {
     constexpr float max = std::numeric_limits<T>::max();
     aiColor4t<T> *colors;
-    input->ExtractData(colors, vertexRemappingTable);
-    auto output = new aiColor4D[input->count];
-    for (size_t i = 0; i < input->count; i++) {
+    const size_t count = input->ExtractData(colors, vertexRemappingTable);
+    auto output = new aiColor4D[count];
+    for (size_t i = 0; i < count; i++) {
         output[i] = aiColor4D(
                 colors[i].r / max, colors[i].g / max,
                 colors[i].b / max, colors[i].a / max);
@@ -609,6 +609,12 @@ void glTF2Importer::ImportMeshes(glTF2::Asset &r) {
                         aim->mColors[c] = GetVertexColorsForType<unsigned char>(attr.color[c], vertexRemappingTable);
                     } else if (componentType == glTF2::ComponentType_UNSIGNED_SHORT) {
                         aim->mColors[c] = GetVertexColorsForType<unsigned short>(attr.color[c], vertexRemappingTable);
+                    }
+                }
+                // A color of three components states no alpha: it is opaque.
+                if (aim->mColors[c] != nullptr && attr.color[c]->GetNumComponents() == 3) {
+                    for (unsigned int i = 0; i < aim->mNumVertices; ++i) {
+                        aim->mColors[c][i].a = 1.f;
                     }
                 }
             }
