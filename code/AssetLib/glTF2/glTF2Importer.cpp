@@ -1042,55 +1042,43 @@ static void BuildVertexWeightMapping(Mesh::Primitive &primitive, std::vector<std
         num_vertices = attr.weight[w]->ExtractData(weights[w], vertexRemappingTablePtr);
     }
 
+    // Each set of joints states its own width: one may hold bytes and the next shorts.
     struct Indices8 {
         uint8_t values[4];
     };
     struct Indices16 {
         uint16_t values[4];
     };
-    Indices8 **indices8 = nullptr;
-    Indices16 **indices16 = nullptr;
-    if (attr.joint[0]->GetElementSize() == 4) {
-        indices8 = new Indices8*[attr.joint.size()];
-        for (size_t j = 0; j < attr.joint.size(); ++j) {
-            attr.joint[j]->ExtractData(indices8[j], vertexRemappingTablePtr);
-        }
-    } else {
-        indices16 = new Indices16 *[attr.joint.size()];
-        for (size_t j = 0; j < attr.joint.size(); ++j) {
-            attr.joint[j]->ExtractData(indices16[j], vertexRemappingTablePtr);
-        }
-    }
-    //
-    if (nullptr == indices8 && nullptr == indices16) {
-        // Something went completely wrong!
-        ai_assert(false);
-        return;
-    }
-
-    for (size_t w = 0; w < attr.weight.size(); ++w) {
+    const auto addSet = [&](const auto *joints, const Weights *setWeights) {
         for (size_t i = 0; i < num_vertices; ++i) {
             for (int j = 0; j < 4; ++j) {
-                const unsigned int bone = (indices8 != nullptr) ? indices8[w][i].values[j] : indices16[w][i].values[j];
-                const float weight = weights[w][i].values[j];
+                const unsigned int bone = joints[i].values[j];
+                const float weight = setWeights[i].values[j];
                 if (weight > 0 && bone < map.size()) {
                     map[bone].reserve(8);
                     map[bone].emplace_back(static_cast<unsigned int>(i), weight);
                 }
             }
         }
+    };
+    for (size_t w = 0; w < attr.weight.size() && w < attr.joint.size(); ++w) {
+        if (attr.joint[w]->GetElementSize() == 4) {
+            Indices8 *joints = nullptr;
+            attr.joint[w]->ExtractData(joints, vertexRemappingTablePtr);
+            addSet(joints, weights[w]);
+            delete[] joints;
+        } else {
+            Indices16 *joints = nullptr;
+            attr.joint[w]->ExtractData(joints, vertexRemappingTablePtr);
+            addSet(joints, weights[w]);
+            delete[] joints;
+        }
     }
 
     for (size_t w = 0; w < attr.weight.size(); ++w) {
         delete[] weights[w];
-        if(indices8)
-            delete[] indices8[w];
-        if (indices16)
-            delete[] indices16[w];
     }
     delete[] weights;
-    delete[] indices8;
-    delete[] indices16;
 }
 
 static std::string GetNodeName(const Node &node) {
